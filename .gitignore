@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+*.webm
+*.wav
+*.caf
+.DS_Store

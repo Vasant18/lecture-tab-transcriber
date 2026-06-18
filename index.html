@@ -1,0 +1,358 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Lecture Tab Transcriber</title>
+<style>
+  :root {
+    --bg: #0f1221; --card: #181c2f; --ink: #e8ebf5; --muted: #9aa3bd;
+    --accent: #7c9cff; --accent2: #57d9a3; --warn: #ffcf6b; --bad: #ff7a85;
+    --line: #2a3050; --code-bg: #0b0e1a;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--ink);
+    font: 16px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    padding: 32px 16px;
+  }
+  .wrap { max-width: 860px; margin: 0 auto; }
+  header { text-align: center; margin-bottom: 22px; }
+  header h1 { font-size: 27px; margin: 0 0 6px; }
+  header p { color: var(--muted); margin: 0; }
+  .banner {
+    border-left: 3px solid var(--accent2); background: rgba(87,217,163,.08);
+    padding: 12px 16px; border-radius: 0 10px 10px 0; margin: 16px 0; font-size: 14px;
+  }
+  .banner.warn { border-color: var(--warn); background: rgba(255,207,107,.08); }
+  .banner.bad  { border-color: var(--bad);  background: rgba(255,122,133,.10); display: none; }
+  .toolbar { display: flex; gap: 10px; align-items: center; margin: 18px 0; }
+  button {
+    font: inherit; cursor: pointer; border-radius: 9px; border: 1px solid var(--line);
+    padding: 8px 14px; background: #222843; color: var(--ink); transition: .12s;
+  }
+  button:hover:not(:disabled) { border-color: var(--accent); }
+  button:disabled { opacity: .4; cursor: not-allowed; }
+  button.primary { background: var(--accent); color: #0b0e1a; border-color: var(--accent); font-weight: 600; }
+  button.danger  { background: #3a2030; border-color: #5a2a3a; }
+  .row {
+    background: var(--card); border: 1px solid var(--line); border-radius: 13px;
+    padding: 14px 16px; margin: 12px 0;
+  }
+  .row-top { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .row-top input.title {
+    flex: 1; min-width: 180px; font: inherit; background: var(--code-bg); color: var(--ink);
+    border: 1px solid var(--line); border-radius: 8px; padding: 8px 11px;
+  }
+  .status { font-size: 13px; color: var(--muted); margin-left: auto; white-space: nowrap; }
+  .status.recording { color: var(--bad); font-weight: 600; }
+  .status.done { color: var(--accent2); font-weight: 600; }
+  .status.failed { color: var(--bad); font-weight: 600; }
+  .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: var(--bad);
+         margin-right: 6px; vertical-align: middle; animation: pulse 1s infinite; }
+  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .25; } }
+  details.results { margin-top: 12px; }
+  details.results summary { cursor: pointer; color: var(--accent); font-size: 14px; }
+  .out-actions { margin: 10px 0; display: flex; gap: 8px; flex-wrap: wrap; }
+  pre {
+    background: var(--code-bg); border: 1px solid var(--line); border-radius: 9px;
+    padding: 12px 14px; overflow: auto; max-height: 320px; font-size: 13px;
+    white-space: pre-wrap; word-break: break-word; color: #d6e0ff;
+  }
+  pre.error { color: var(--bad); }
+  .hint { font-size: 12.5px; color: var(--muted); margin-top: 4px; }
+  code.k { background: var(--code-bg); padding: 1px 6px; border-radius: 5px; font-size: .88em; }
+  footer { text-align: center; color: var(--muted); font-size: 12.5px; margin-top: 26px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>🎧 Lecture Tab Transcriber</h1>
+    <p>Capture <strong>one browser tab's</strong> audio at a time — no mixing — and transcribe it locally.</p>
+  </header>
+
+  <div class="banner">
+    <strong>How it works:</strong> Click <em>Add tab → Start</em>, pick the tab playing your lecture, and
+    <strong>tick “Share tab audio”</strong> in Chrome's picker. Each row captures a different tab independently.
+    Hit <em>Transcribe</em> when done — Whisper runs on your Mac, you get <code class="k">notes.md</code>, and the
+    audio is deleted automatically.
+  </div>
+  <div class="banner warn">
+    🔊 Keep the <strong>video player's own volume</strong> up. Your Mac's system volume can be low/muted — that
+    doesn't affect the recording. But don't use the tab's mute button: that silences the capture too.
+  </div>
+  <div class="banner bad" id="browser-warning">
+    ⚠️ This needs <strong>Google Chrome or Microsoft Edge</strong>. Per-tab audio capture isn't available in this browser.
+  </div>
+
+  <div class="toolbar">
+    <button class="primary" id="add-row">➕ Add tab</button>
+    <span class="hint">Add one row per video you want to record.</span>
+  </div>
+
+  <div id="rows"></div>
+
+  <footer>Runs 100% on your machine • reuses your local Whisper pipeline • nothing uploaded anywhere</footer>
+</div>
+
+<script>
+(() => {
+  "use strict";
+
+  const PREFERRED_MIME = "audio/webm;codecs=opus";
+  const MIME = (window.MediaRecorder && MediaRecorder.isTypeSupported(PREFERRED_MIME))
+    ? PREFERRED_MIME : "audio/webm";
+
+  const rows = [];
+  const rowsEl = document.getElementById("rows");
+
+  // Feature detection — getDisplayMedia + tab audio is Chromium-only.
+  const supported = !!(navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia
+    && window.MediaRecorder);
+  if (!supported) {
+    document.getElementById("browser-warning").style.display = "block";
+  }
+
+  document.getElementById("add-row").addEventListener("click", addRow);
+  // Start with one row ready.
+  addRow();
+
+  function addRow() {
+    const id = "r" + Math.random().toString(36).slice(2, 10);
+    const el = document.createElement("div");
+    el.className = "row";
+    el.dataset.id = id;
+    el.innerHTML = `
+      <div class="row-top">
+        <input class="title" placeholder="Title (e.g. Week 4 – Token Program)">
+        <button class="btn-start">Start</button>
+        <button class="btn-stop" disabled>Stop</button>
+        <button class="btn-transcribe" disabled>Transcribe</button>
+        <button class="btn-remove danger" title="Remove this row">✕</button>
+        <span class="status">Ready</span>
+      </div>
+      <div class="hint err-hint" style="display:none"></div>
+      <details class="results" hidden>
+        <summary>Results</summary>
+        <div class="out-actions">
+          <button class="btn-copy">Copy notes</button>
+          <span class="hint folder-path"></span>
+        </div>
+        <pre class="notes-output"></pre>
+        <pre class="transcript-output"></pre>
+      </details>`;
+    rowsEl.appendChild(el);
+
+    const row = {
+      id, el,
+      state: "idle",
+      stream: null,
+      recorder: null,
+      chunks: [],
+      sessionId: null,
+      pollTimer: null,
+      titleEl: el.querySelector(".title"),
+      startBtn: el.querySelector(".btn-start"),
+      stopBtn: el.querySelector(".btn-stop"),
+      transcribeBtn: el.querySelector(".btn-transcribe"),
+      removeBtn: el.querySelector(".btn-remove"),
+      statusEl: el.querySelector(".status"),
+      errHint: el.querySelector(".err-hint"),
+      resultsEl: el.querySelector(".results"),
+      notesEl: el.querySelector(".notes-output"),
+      transcriptEl: el.querySelector(".transcript-output"),
+      copyBtn: el.querySelector(".btn-copy"),
+      folderEl: el.querySelector(".folder-path"),
+    };
+    rows.push(row);
+
+    row.startBtn.addEventListener("click", () => startRecording(row));
+    row.stopBtn.addEventListener("click", () => stopRecording(row));
+    row.transcribeBtn.addEventListener("click", () => transcribeRow(row));
+    row.removeBtn.addEventListener("click", () => removeRow(row));
+    row.copyBtn.addEventListener("click", () => {
+      navigator.clipboard.writeText(row.notesEl.textContent || "");
+      row.copyBtn.textContent = "Copied!";
+      setTimeout(() => (row.copyBtn.textContent = "Copy notes"), 1200);
+    });
+
+    if (!supported) row.startBtn.disabled = true;
+  }
+
+  function removeRow(row) {
+    if (row.state === "recording") stopStream(row);
+    if (row.pollTimer) clearInterval(row.pollTimer);
+    row.el.remove();
+    const i = rows.indexOf(row);
+    if (i >= 0) rows.splice(i, 1);
+  }
+
+  function setState(row, state, msg) {
+    row.state = state;
+    row.statusEl.className = "status " + state;
+    const labels = {
+      idle: "Ready", recording: "Recording", stopped: "Recorded — ready to transcribe",
+      uploading: "Uploading…", queued: "Queued…", transcribing: "Transcribing…",
+      done: "Done", failed: "Failed",
+    };
+    const dot = state === "recording" ? '<span class="dot"></span>' : "";
+    row.statusEl.innerHTML = dot + (msg || labels[state] || state);
+
+    row.startBtn.disabled = !supported || (state !== "idle" && state !== "stopped" && state !== "done" && state !== "failed");
+    row.stopBtn.disabled = state !== "recording";
+    const canTranscribe = (state === "stopped") && row.chunks.length > 0;
+    row.transcribeBtn.disabled = !canTranscribe;
+  }
+
+  function showError(row, text) {
+    row.errHint.style.display = "block";
+    row.errHint.style.color = "var(--bad)";
+    row.errHint.textContent = text;
+  }
+  function clearError(row) {
+    row.errHint.style.display = "none";
+    row.errHint.textContent = "";
+  }
+
+  async function startRecording(row) {
+    clearError(row);
+    // getDisplayMedia MUST be the first await in this click handler (user-gesture token).
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getDisplayMedia({
+        video: { frameRate: 1 },
+        audio: {
+          suppressLocalAudioPlayback: false,
+          noiseSuppression: false,
+          echoCancellation: false,
+          autoGainControl: false,
+        },
+      });
+    } catch (e) {
+      if (e && e.name === "NotAllowedError") {
+        setState(row, "idle", "Picker cancelled — try again");
+      } else {
+        setState(row, "failed");
+        showError(row, "Could not start capture: " + (e && e.message ? e.message : e));
+      }
+      return;
+    }
+
+    // Drop the video track; keep audio only.
+    stream.getVideoTracks().forEach((t) => t.stop());
+    const audioTracks = stream.getAudioTracks();
+    if (audioTracks.length === 0) {
+      stream.getTracks().forEach((t) => t.stop());
+      setState(row, "idle", "No audio captured");
+      showError(row, 'No tab audio. In the Chrome picker, tick "Share tab audio" (bottom-left) before clicking Share.');
+      return;
+    }
+
+    const audioStream = new MediaStream(audioTracks);
+    row.stream = stream;
+    row.chunks = [];
+    const recorder = new MediaRecorder(audioStream, { mimeType: MIME });
+    row.recorder = recorder;
+    recorder.ondataavailable = (ev) => { if (ev.data && ev.data.size > 0) row.chunks.push(ev.data); };
+    recorder.onstop = () => {
+      stopStream(row);
+      setState(row, "stopped");
+    };
+    // If the user clicks Chrome's "Stop sharing" bar, the track ends.
+    audioTracks[0].addEventListener("ended", () => {
+      if (row.state === "recording") stopRecording(row);
+    });
+
+    recorder.start();
+    setState(row, "recording");
+  }
+
+  function stopRecording(row) {
+    if (row.recorder && row.recorder.state !== "inactive") {
+      row.recorder.stop(); // fires onstop -> setState stopped
+    } else {
+      stopStream(row);
+      setState(row, "stopped");
+    }
+  }
+
+  function stopStream(row) {
+    if (row.stream) {
+      row.stream.getTracks().forEach((t) => t.stop());
+      row.stream = null;
+    }
+  }
+
+  async function transcribeRow(row) {
+    const blob = new Blob(row.chunks, { type: MIME });
+    if (blob.size < 1024) {
+      setState(row, "failed");
+      showError(row, "Recording too short / empty — was the audio actually playing?");
+      return;
+    }
+    clearError(row);
+    setState(row, "uploading");
+
+    const fd = new FormData();
+    fd.append("audio", blob, "recording.webm");
+    fd.append("title", (row.titleEl.value || "").trim() || "Lecture");
+    fd.append("lang", "auto");
+    fd.append("model", "large-v3-turbo");
+
+    let data;
+    try {
+      const resp = await fetch("/api/transcribe", { method: "POST", body: fd });
+      data = await resp.json();
+      if (!resp.ok || data.error) throw new Error(data.error || ("HTTP " + resp.status));
+    } catch (e) {
+      setState(row, "failed");
+      showError(row, "Upload failed: " + (e && e.message ? e.message : e));
+      return;
+    }
+
+    row.sessionId = data.session_id;
+    setState(row, "queued");
+    row.pollTimer = setInterval(() => pollStatus(row), 3000);
+  }
+
+  async function pollStatus(row) {
+    let data;
+    try {
+      const resp = await fetch("/api/status/" + row.sessionId);
+      data = await resp.json();
+    } catch (e) {
+      return; // transient; try again next tick
+    }
+    if (data.status === "done") {
+      clearInterval(row.pollTimer);
+      setState(row, "done");
+      row.notesEl.textContent = data.notes || "";
+      row.transcriptEl.textContent = data.transcript || "";
+      row.folderEl.textContent = data.folder ? ("Saved to: " + data.folder) : "";
+      row.resultsEl.hidden = false;
+      row.resultsEl.open = true;
+    } else if (data.status === "failed") {
+      clearInterval(row.pollTimer);
+      setState(row, "failed");
+      showError(row, data.error || "Transcription failed.");
+      if (data.error) {
+        row.notesEl.className = "notes-output error";
+        row.notesEl.textContent = data.error;
+        row.resultsEl.hidden = false;
+      }
+    } else if (data.status === "queued") {
+      setState(row, "queued", data.position ? ("Queued — position " + data.position) : "Queued…");
+    } else {
+      setState(row, "transcribing");
+    }
+  }
+
+  window.addEventListener("beforeunload", (e) => {
+    const busy = rows.some((r) => r.state === "recording" || r.state === "uploading");
+    if (busy) { e.preventDefault(); e.returnValue = ""; }
+  });
+})();
+</script>
+</body>
+</html>
