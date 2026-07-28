@@ -14,7 +14,7 @@ Endpoints:
 Config via env vars (all optional):
   PORT           default 7070
   TRANSCRIBE_SH  default <sibling lecture-transcriber>/bin/transcribe.sh
-  OUT_BASE       default ~/Documents/LectureTabTranscripts
+  OUT_BASE       default ~/LectureTranscripts
 """
 
 import json
@@ -43,7 +43,7 @@ TRANSCRIBE_SH = os.environ.get(
 )
 
 OUT_BASE = pathlib.Path(
-    os.environ.get("OUT_BASE", os.path.expanduser("~/Documents/LectureTabTranscripts"))
+    os.environ.get("OUT_BASE", os.path.expanduser("~/LectureTranscripts"))
 )
 
 MAX_BYTES = 500 * 1024 * 1024  # reject uploads larger than 500 MB

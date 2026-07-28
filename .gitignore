@@ -4,3 +4,4 @@ __pycache__/
 *.wav
 *.caf
 .DS_Store
+.claude/
