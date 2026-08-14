@@ -49,6 +49,28 @@ cd ~/lecture-tab-transcriber
 Transcriptions run **one at a time** (a queue), so if you transcribe several at once the
 later ones show a queue position. Recording many tabs simultaneously is fine.
 
+## Already have a transcript? (upload → store → generate notes later)
+
+If you already downloaded a transcript (e.g. a tactiq `.txt`), you don't need to record
+anything. Scroll to **"📄 Already have a transcript?"** on the page:
+
+1. Optionally set a **title** (defaults to the file name).
+2. **Choose a `.txt` file** (or paste the text into the box).
+3. Click **Upload & store**. The transcript is **saved, not transcribed** — it lands in a
+   session folder marked `status: "pending"` (see `meta.json`).
+4. It appears under **🕒 Pending notes** with its folder path.
+
+Then, to turn stored transcripts into **detailed knowledge-base notes**, do it from the
+terminal with your assistant:
+
+> Open your AI assistant in this repo (or the transcript's folder) and say
+> **"process the pending transcripts"**. It reads each pending folder's `transcript.txt`
+> and builds the full notes.
+
+This split is deliberate: the tool has **no local LLM**, so it stores the raw text and lets
+the assistant (which does have one) generate the rich notes on demand. Use the
+`bin/list-pending.sh` helper to print the pending folders for the assistant.
+
 ## Important notes
 - 🔊 Keep the **video player's own volume** up. Your Mac's **system volume can be muted** —
   it doesn't affect the capture. But don't use the **tab's mute button**: that silences
@@ -61,19 +83,36 @@ later ones show a queue position. Recording many tabs simultaneously is fine.
 
 ## Output
 ```
-~/Documents/LectureTabTranscripts/<date>_<title>/
-    notes.md          <- timestamped every ~30s, best for studying
+<OUT_BASE>/<date>_<title>/
+    notes.md          <- timestamped every ~30s, best for studying (recorded audio)
     transcript.txt    <- plain text
     transcript.srt    <- subtitles
     (recording.webm and audio.wav are deleted after success)
+
+<OUT_BASE>/<date>_<title>/          # for an UPLOADED transcript
+    transcript.txt    <- the text you uploaded/pasted
+    meta.json         <- { status: "pending" | "notes_done", title, ... }
+    (detailed notes are added here later by the assistant)
 ```
 
 ## How it works
-- **`index.html`** — the recorder UI. Uses `getDisplayMedia` to capture one tab's audio,
-  records it with `MediaRecorder` to WebM/Opus, and POSTs it to the backend.
+- **`index.html`** — the recorder UI plus the transcript-upload block. Records tab audio
+  with `MediaRecorder` and POSTs it, or uploads an existing `.txt` to store for later.
 - **`server.py`** — pure-stdlib local server. Saves the upload, runs the existing
   `transcribe.sh` on it (sequential queue), deletes the audio, returns the text.
+  For uploaded transcripts it just parks the text with `meta.json` (`status: pending`).
+  Includes a small stdlib multipart parser (`parse_multipart`) since Python 3.13+ removed `cgi`.
+- **`bin/list-pending.sh`** — prints pending transcript folders (for the notes step).
 - **`run.command`** — starts the server and opens Chrome.
+
+### Endpoints
+| Method | Path | Purpose |
+|--------|------|---------|
+| GET  | `/` | the UI |
+| POST | `/api/transcribe` | multipart `{audio,title,lang,model}` → `{session_id}` (record → notes) |
+| GET  | `/api/status/<id>` | `{status,...}` for a transcription job |
+| POST | `/api/upload-transcript` | multipart `{transcript(file) \| text, title}` → stores as pending |
+| GET  | `/api/pending` | `{pending:[…]}` transcripts awaiting note generation |
 
 Config via env vars: `PORT` (default 7070), `TRANSCRIBE_SH` (path to the sibling
 pipeline), `OUT_BASE` (default `~/Documents/LectureTabTranscripts`).

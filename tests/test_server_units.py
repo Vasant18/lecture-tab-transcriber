@@ -4,6 +4,7 @@ Run: python3 -m unittest discover -s tests -v
 """
 
 import http.client
+import json
 import os
 import pathlib
 import re
@@ -105,6 +106,76 @@ class TestPureFunctions(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("--model") + 1], "badmodelname")
         self.assertEqual(cmd[cmd.index("--lang") + 1], "en")
 
+    # -- uploaded-transcript helpers -------------------------------------- #
+
+    def test_write_transcript_session_creates_files(self):
+        d = server.write_transcript_session(
+            "My Backend Talk", "hello transcript body", self.base,
+            source_filename="tactiq-free-transcript-abc.txt",
+        )
+        self.assertTrue(d.exists())
+        self.assertEqual((d / "transcript.txt").read_text(encoding="utf-8"),
+                         "hello transcript body")
+        meta = server.read_meta(d)
+        self.assertEqual(meta["status"], "pending")
+        self.assertEqual(meta["kind"], "uploaded_transcript")
+        self.assertEqual(meta["title"], "My Backend Talk")
+        self.assertEqual(meta["source_filename"], "tactiq-free-transcript-abc.txt")
+        self.assertEqual(meta["chars"], len("hello transcript body"))
+
+    def test_read_meta_missing_returns_none(self):
+        self.assertIsNone(server.read_meta(self.base))
+
+    def test_parse_multipart_text_and_file(self):
+        boundary = "XYZbound"
+        parts = [
+            f"--{boundary}",
+            'Content-Disposition: form-data; name="title"',
+            "",
+            "My Talk",
+            f"--{boundary}",
+            'Content-Disposition: form-data; name="transcript"; filename="a.txt"',
+            "Content-Type: text/plain",
+            "",
+            "hello body",
+            f"--{boundary}--",
+            "",
+        ]
+        body = "\r\n".join(parts).encode()
+        fields = server.parse_multipart(
+            f"multipart/form-data; boundary={boundary}", body)
+        self.assertEqual(fields["title"].value, "My Talk")
+        self.assertIsNone(fields["title"].filename)
+        self.assertEqual(fields["transcript"].filename, "a.txt")
+        self.assertEqual(fields["transcript"].value, "hello body")
+
+    def test_parse_multipart_no_boundary(self):
+        self.assertEqual(server.parse_multipart("multipart/form-data", b"x"), {})
+
+    def test_list_pending_only_pending_with_transcript(self):
+        # 1) a valid pending session
+        server.write_transcript_session("Pending One", "body one", self.base)
+        # 2) a session marked notes_done -> excluded
+        done = server.write_transcript_session("Done One", "body two", self.base)
+        m = server.read_meta(done); m["status"] = "notes_done"
+        (done / "meta.json").write_text(json.dumps(m), encoding="utf-8")
+        # 3) a folder with meta but no transcript.txt -> excluded
+        broken = server.make_session_folder("Broken", self.base)
+        (broken / "meta.json").write_text(
+            json.dumps({"status": "pending", "title": "Broken"}), encoding="utf-8")
+        # 4) an unrelated folder (audio session) with no meta -> excluded
+        server.make_session_folder("AudioOnly", self.base)
+
+        pending = server.list_pending(self.base)
+        titles = [p["title"] for p in pending]
+        self.assertIn("Pending One", titles)
+        self.assertNotIn("Done One", titles)
+        self.assertNotIn("Broken", titles)
+        self.assertEqual(len(pending), 1)
+
+    def test_list_pending_missing_base_dir_ok(self):
+        self.assertEqual(server.list_pending(self.base / "nope"), [])
+
 
 # --------------------------------------------------------------------------- #
 # Task 2 — worker thread (mock subprocess.run)
@@ -199,12 +270,15 @@ def _encode_multipart(fields, file_field=None):
         lines.append(b"")
         lines.append(str(value).encode())
     if file_field is not None:
-        name, filename, data = file_field
+        name, filename, data = file_field[0], file_field[1], file_field[2]
+        file_ct = file_field[3] if len(file_field) > 3 else "audio/webm"
+        if isinstance(data, str):
+            data = data.encode()
         lines.append(f"--{boundary}".encode())
         lines.append(
             f'Content-Disposition: form-data; name="{name}"; filename="{filename}"'.encode()
         )
-        lines.append(b"Content-Type: audio/webm")
+        lines.append(f"Content-Type: {file_ct}".encode())
         lines.append(b"")
         lines.append(data)
     lines.append(f"--{boundary}--".encode())
@@ -320,6 +394,59 @@ class TestHttpIntegration(unittest.TestCase):
         )
         c = self._conn()
         c.request("POST", "/api/transcribe", body=body, headers={"Content-Type": ct})
+        self.assertEqual(c.getresponse().status, 400)
+        c.close()
+
+    def test_upload_transcript_file_then_pending(self):
+        text = "This is a stored transcript. " * 5
+        ct, body = _encode_multipart(
+            {"title": "Backend Intro"},
+            file_field=("transcript", "tactiq-free-transcript-xyz.txt", text, "text/plain"),
+        )
+        c = self._conn()
+        c.request("POST", "/api/upload-transcript", body=body, headers={"Content-Type": ct})
+        r = c.getresponse()
+        data = json.loads(r.read().decode())
+        c.close()
+        self.assertEqual(r.status, 200, data)
+        self.assertEqual(data["status"], "pending")
+        folder = pathlib.Path(data["folder"])
+        self.assertTrue((folder / "transcript.txt").exists())
+        self.assertTrue((folder / "meta.json").exists())
+
+        # It now shows up in /api/pending.
+        c = self._conn()
+        c.request("GET", "/api/pending")
+        r = c.getresponse()
+        pend = json.loads(r.read().decode())
+        c.close()
+        titles = [p["title"] for p in pend["pending"]]
+        self.assertIn("Backend Intro", titles)
+
+    def test_upload_transcript_pasted_text(self):
+        ct, body = _encode_multipart(
+            {"title": "", "text": "pasted transcript body that is long enough"},
+            file_field=None,
+        )
+        c = self._conn()
+        c.request("POST", "/api/upload-transcript", body=body, headers={"Content-Type": ct})
+        r = c.getresponse()
+        data = json.loads(r.read().decode())
+        c.close()
+        self.assertEqual(r.status, 200, data)
+        self.assertEqual(data["title"], "Transcript")  # default when none given
+
+    def test_upload_transcript_empty_400(self):
+        ct, body = _encode_multipart({"title": "x", "text": "  "}, file_field=None)
+        c = self._conn()
+        c.request("POST", "/api/upload-transcript", body=body, headers={"Content-Type": ct})
+        self.assertEqual(c.getresponse().status, 400)
+        c.close()
+
+    def test_upload_transcript_missing_400(self):
+        ct, body = _encode_multipart({"title": "x"}, file_field=None)
+        c = self._conn()
+        c.request("POST", "/api/upload-transcript", body=body, headers={"Content-Type": ct})
         self.assertEqual(c.getresponse().status, 400)
         c.close()
 

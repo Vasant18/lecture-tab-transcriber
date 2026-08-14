@@ -63,6 +63,23 @@
   .hint { font-size: 12.5px; color: var(--muted); margin-top: 4px; }
   code.k { background: var(--code-bg); padding: 1px 6px; border-radius: 5px; font-size: .88em; }
   footer { text-align: center; color: var(--muted); font-size: 12.5px; margin-top: 26px; }
+  .upload-block { margin-top: 34px; border-top: 1px solid var(--line); padding-top: 20px; }
+  .upload-block h2 { font-size: 18px; margin: 0 0 6px; }
+  .file-input { font: inherit; color: var(--muted); max-width: 230px; }
+  .paste-area {
+    width: 100%; min-height: 84px; margin-top: 8px; resize: vertical; font: 13px/1.5 monospace;
+    background: var(--code-bg); color: #d6e0ff; border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px;
+  }
+  .pending-head { display: flex; align-items: center; gap: 12px; margin-top: 26px; }
+  .pending-head h2 { margin: 0; font-size: 18px; }
+  .pending-item {
+    background: var(--card); border: 1px solid var(--line); border-radius: 11px;
+    padding: 11px 14px; margin: 9px 0; display: flex; gap: 10px; align-items: center; flex-wrap: wrap;
+  }
+  .pending-item .pi-title { font-weight: 600; }
+  .pending-item .pi-meta { font-size: 12.5px; color: var(--muted); }
+  .pending-item .pi-path { font-size: 12px; color: var(--muted); width: 100%; word-break: break-all; }
+  .pending-item .btn-copy-path { margin-left: auto; }
 </style>
 </head>
 <body>
@@ -92,6 +109,36 @@
   </div>
 
   <div id="rows"></div>
+
+  <section class="upload-block">
+    <h2>📄 Already have a transcript?</h2>
+    <p class="hint">
+      Upload a <code class="k">.txt</code> you downloaded (e.g. from tactiq) or paste it below.
+      It's <strong>stored, not transcribed</strong> — then generate detailed notes from the terminal
+      when you're ready. Nothing leaves your machine.
+    </p>
+    <div class="row">
+      <div class="row-top">
+        <input class="title" id="up-title" placeholder="Title (optional — defaults to the file name)">
+        <input type="file" id="up-file" accept=".txt,.srt,.md,text/plain" class="file-input">
+        <button class="primary" id="up-btn">Upload &amp; store</button>
+        <span class="status" id="up-status">Ready</span>
+      </div>
+      <div class="hint">Or paste the transcript text instead of choosing a file:</div>
+      <textarea id="up-text" class="paste-area" placeholder="Paste transcript text here (optional)…"></textarea>
+      <div class="hint err-hint" id="up-err" style="display:none"></div>
+    </div>
+
+    <div class="pending-head">
+      <h2>🕒 Pending notes</h2>
+      <button id="refresh-pending">↻ Refresh</button>
+    </div>
+    <p class="hint">
+      Stored transcripts waiting for note generation. In the terminal, tell your assistant
+      <em>"process the pending transcripts"</em> — it reads these folders and builds the detailed notes.
+    </p>
+    <div id="pending-list"><p class="hint">Nothing pending.</p></div>
+  </section>
 
   <footer>Runs 100% on your machine • reuses your local Whisper pipeline • nothing uploaded anywhere</footer>
 </div>
@@ -347,6 +394,101 @@
       setState(row, "transcribing");
     }
   }
+
+  // ---- Upload an existing transcript (store only; notes generated later) ---- #
+  const upFile = document.getElementById("up-file");
+  const upText = document.getElementById("up-text");
+  const upTitle = document.getElementById("up-title");
+  const upBtn = document.getElementById("up-btn");
+  const upStatus = document.getElementById("up-status");
+  const upErr = document.getElementById("up-err");
+
+  function upShowError(msg) {
+    upErr.style.display = "block";
+    upErr.style.color = "var(--bad)";
+    upErr.textContent = msg;
+  }
+  function upClearError() { upErr.style.display = "none"; upErr.textContent = ""; }
+
+  upBtn.addEventListener("click", async () => {
+    upClearError();
+    const file = upFile.files && upFile.files[0];
+    const pasted = (upText.value || "").trim();
+    if (!file && !pasted) {
+      upShowError("Choose a .txt file or paste some transcript text first.");
+      return;
+    }
+
+    const fd = new FormData();
+    fd.append("title", (upTitle.value || "").trim());
+    if (file) fd.append("transcript", file, file.name);
+    else fd.append("text", pasted);
+
+    upStatus.className = "status";
+    upStatus.textContent = "Uploading…";
+    upBtn.disabled = true;
+
+    try {
+      const resp = await fetch("/api/upload-transcript", { method: "POST", body: fd });
+      const data = await resp.json();
+      if (!resp.ok || data.error) throw new Error(data.error || ("HTTP " + resp.status));
+      upStatus.className = "status done";
+      upStatus.textContent = "Stored ✓";
+      upFile.value = "";
+      upText.value = "";
+      upTitle.value = "";
+      loadPending();
+    } catch (e) {
+      upStatus.className = "status failed";
+      upStatus.textContent = "Failed";
+      upShowError("Upload failed: " + (e && e.message ? e.message : e));
+    } finally {
+      upBtn.disabled = false;
+    }
+  });
+
+  // ---- Pending notes list ---- #
+  const pendingList = document.getElementById("pending-list");
+  document.getElementById("refresh-pending").addEventListener("click", loadPending);
+
+  async function loadPending() {
+    let data;
+    try {
+      const resp = await fetch("/api/pending");
+      data = await resp.json();
+    } catch (e) {
+      return; // transient
+    }
+    const items = (data && data.pending) || [];
+    if (items.length === 0) {
+      pendingList.innerHTML = '<p class="hint">Nothing pending.</p>';
+      return;
+    }
+    pendingList.innerHTML = "";
+    items.forEach((it) => {
+      const div = document.createElement("div");
+      div.className = "pending-item";
+      const kb = it.chars ? (Math.round(it.chars / 102.4) / 10) + " KB" : "";
+      const meta = [it.created, kb, it.source_filename].filter(Boolean).join(" · ");
+      div.innerHTML = `
+        <span class="pi-title"></span>
+        <span class="pi-meta"></span>
+        <button class="btn-copy-path">Copy folder path</button>
+        <span class="pi-path"></span>`;
+      div.querySelector(".pi-title").textContent = it.title || "(untitled)";
+      div.querySelector(".pi-meta").textContent = meta;
+      div.querySelector(".pi-path").textContent = it.folder;
+      const btn = div.querySelector(".btn-copy-path");
+      btn.addEventListener("click", () => {
+        navigator.clipboard.writeText(it.folder || "");
+        btn.textContent = "Copied!";
+        setTimeout(() => (btn.textContent = "Copy folder path"), 1200);
+      });
+      pendingList.appendChild(div);
+    });
+  }
+
+  loadPending();
 
   window.addEventListener("beforeunload", (e) => {
     const busy = rows.some((r) => r.state === "recording" || r.state === "uploading");

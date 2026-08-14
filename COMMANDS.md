@@ -38,6 +38,24 @@ OUT_BASE="$HOME/Desktop/TabTranscripts" ./run.command
 
 ---
 
+## 2b. Already have a transcript? (upload → store → notes later)
+
+You don't have to record. On the page, use **"📄 Already have a transcript?"**:
+choose a `.txt` (or paste text) → **Upload & store**. It's saved as *pending* (not
+transcribed) and shows under **🕒 Pending notes**.
+
+Then generate the detailed notes from the terminal:
+
+```bash
+# See what's waiting (uses OUT_BASE, default ~/LectureTranscripts)
+./bin/list-pending.sh
+```
+
+Then, in your AI assistant, say: **"process the pending transcripts"**. It reads each
+pending folder's `transcript.txt` and writes the detailed notes there.
+
+---
+
 ## 3. Where results go
 
 ```

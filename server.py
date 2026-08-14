@@ -6,10 +6,13 @@ through the existing macOS `transcribe.sh` pipeline (whisper.cpp), and deletes
 the audio once the text outputs exist. Pure Python 3.9 stdlib — no pip installs.
 
 Endpoints:
-  GET  /                  -> index.html
-  GET  /index.html        -> index.html
-  POST /api/transcribe    -> multipart {audio, title, lang, model} -> {session_id}
-  GET  /api/status/<id>   -> {status, ...}  (queued|transcribing|done|failed)
+  GET  /                     -> index.html
+  GET  /index.html           -> index.html
+  POST /api/transcribe       -> multipart {audio, title, lang, model} -> {session_id}
+  GET  /api/status/<id>      -> {status, ...}  (queued|transcribing|done|failed)
+  POST /api/upload-transcript-> multipart {transcript(file) OR text, title} -> {folder}
+                               (stores an existing .txt for later note generation)
+  GET  /api/pending          -> {pending: [{folder, title, created, chars, ...}]}
 
 Config via env vars (all optional):
   PORT           default 7070
@@ -49,9 +52,81 @@ OUT_BASE = pathlib.Path(
 MAX_BYTES = 500 * 1024 * 1024  # reject uploads larger than 500 MB
 MIN_BYTES = 1024               # reject blobs smaller than 1 KB (empty recording)
 
+MAX_TRANSCRIPT_BYTES = 20 * 1024 * 1024  # reject text transcripts larger than 20 MB
+MIN_TRANSCRIPT_BYTES = 20                # reject essentially-empty transcripts
+
 # --------------------------------------------------------------------------- #
 # Pure functions (importable, unit-tested in tests/test_server_units.py)
 # --------------------------------------------------------------------------- #
+
+
+class MultipartField:
+    """One parsed multipart/form-data part (cgi.FieldStorage replacement)."""
+
+    __slots__ = ("name", "filename", "raw")
+
+    def __init__(self, name, filename, raw):
+        self.name = name
+        self.filename = filename
+        self.raw = raw
+
+    @property
+    def value(self):
+        """Best-effort text value of the field."""
+        return self.raw.decode("utf-8", "replace")
+
+
+def parse_multipart(content_type, body):
+    """Parse a multipart/form-data body into {name: MultipartField}.
+
+    Pure-stdlib replacement for cgi.FieldStorage, which was removed in
+    Python 3.13. Handles the simple flat forms this server uses (a few text
+    fields plus at most one file part). Returns {} if the boundary is missing.
+    """
+    fields = {}
+    marker = "boundary="
+    idx = content_type.find(marker)
+    if idx == -1:
+        return fields
+    boundary = content_type[idx + len(marker):].strip().strip('"')
+    if not boundary:
+        return fields
+
+    delim = b"--" + boundary.encode()
+    for segment in body.split(delim):
+        seg = segment.strip(b"\r\n")
+        if not seg or seg == b"--":
+            continue
+        head, sep, content = seg.partition(b"\r\n\r\n")
+        if not sep:
+            continue
+        headers = head.decode("utf-8", "replace")
+        disp = ""
+        for line in headers.split("\r\n"):
+            if line.lower().startswith("content-disposition:"):
+                disp = line
+                break
+        if "form-data" not in disp:
+            continue
+        name = _mp_param(disp, "name")
+        if name is None:
+            continue
+        filename = _mp_param(disp, "filename")
+        fields[name] = MultipartField(name, filename, content)
+    return fields
+
+
+def _mp_param(disposition, key):
+    """Pull a quoted parameter (name=, filename=) out of a header line."""
+    token = key + '="'
+    start = disposition.find(token)
+    if start == -1:
+        return None
+    start += len(token)
+    end = disposition.find('"', start)
+    if end == -1:
+        return None
+    return disposition[start:end]
 
 
 def safe_title(title):
@@ -102,6 +177,69 @@ def collect_results(session_dir):
         "transcript": (session_dir / "transcript.txt").read_text(encoding="utf-8"),
         "folder": str(session_dir),
     }
+
+
+def write_transcript_session(title, text, base_dir, source_filename=None):
+    """Store an already-existing transcript for later note generation.
+
+    Creates a session folder, writes ``transcript.txt`` and a ``meta.json``
+    marking it ``status: "pending"`` so the notes step (run separately, in the
+    terminal) can find it. Returns the folder path.
+    """
+    session_dir = make_session_folder(title, base_dir)
+    (session_dir / "transcript.txt").write_text(text, encoding="utf-8")
+    meta = {
+        "kind": "uploaded_transcript",
+        "title": title or "Lecture",
+        "status": "pending",            # pending -> notes_done
+        "created": datetime.now().isoformat(timespec="seconds"),
+        "source_filename": source_filename,
+        "chars": len(text),
+        "notes_file": None,             # set when notes are generated
+    }
+    (session_dir / "meta.json").write_text(
+        json.dumps(meta, indent=2), encoding="utf-8"
+    )
+    return session_dir
+
+
+def read_meta(session_dir):
+    """Return the parsed meta.json for a session, or None if absent/invalid."""
+    p = pathlib.Path(session_dir) / "meta.json"
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        return None
+
+
+def list_pending(base_dir):
+    """List stored transcripts still awaiting note generation.
+
+    Scans immediate subfolders of ``base_dir`` for a ``meta.json`` whose
+    ``status`` is ``"pending"`` and a ``transcript.txt`` beside it. Returns a
+    list of dicts sorted newest-first.
+    """
+    base_dir = pathlib.Path(base_dir)
+    out = []
+    if not base_dir.exists():
+        return out
+    for child in base_dir.iterdir():
+        if not child.is_dir():
+            continue
+        meta = read_meta(child)
+        if not meta or meta.get("status") != "pending":
+            continue
+        if not (child / "transcript.txt").exists():
+            continue
+        out.append({
+            "folder": str(child),
+            "title": meta.get("title", child.name),
+            "created": meta.get("created", ""),
+            "chars": meta.get("chars", 0),
+            "source_filename": meta.get("source_filename"),
+        })
+    out.sort(key=lambda d: d["created"], reverse=True)
+    return out
 
 
 def build_transcribe_cmd(audio_path, title, model, lang):
@@ -233,11 +371,17 @@ class TabTranscribeHandler(BaseHTTPRequestHandler):
         if self.path.startswith("/api/status/"):
             self._handle_status(self.path[len("/api/status/"):])
             return
+        if self.path == "/api/pending":
+            self._handle_pending()
+            return
         self._send_json(404, {"error": "not found"})
 
     def do_POST(self):
         if self.path == "/api/transcribe":
             self._handle_transcribe()
+            return
+        if self.path == "/api/upload-transcript":
+            self._handle_upload_transcript()
             return
         self._send_json(404, {"error": "not found"})
 
@@ -255,42 +399,39 @@ class TabTranscribeHandler(BaseHTTPRequestHandler):
         snapshot.pop("audio_path", None)  # internal-only
         self._send_json(200, snapshot)
 
-    def _handle_transcribe(self):
-        import cgi
+    def _read_multipart(self, max_bytes):
+        """Validate + read a multipart body. Returns (fields, error_tuple).
 
+        On any problem returns (None, (code, message)); the caller sends it.
+        """
         content_type = self.headers.get("Content-Type", "")
         if "multipart/form-data" not in content_type:
-            self._send_json(400, {"error": "expected multipart/form-data"})
-            return
-
+            return None, (400, "expected multipart/form-data")
         try:
             content_length = int(self.headers.get("Content-Length", 0))
         except ValueError:
             content_length = 0
-        if content_length > MAX_BYTES:
-            self._send_json(413, {"error": f"file too large (>{MAX_BYTES // 1024 // 1024}MB)"})
+        if content_length > max_bytes:
+            return None, (413, f"too large (>{max_bytes // 1024 // 1024}MB)")
+        body = self.rfile.read(content_length) if content_length else b""
+        return parse_multipart(content_type, body), None
+
+    def _handle_transcribe(self):
+        fields, err = self._read_multipart(MAX_BYTES)
+        if err is not None:
+            self._send_json(err[0] if err[0] != 400 else 400, {"error": err[1]})
             return
 
-        fs = cgi.FieldStorage(
-            fp=self.rfile,
-            headers=self.headers,
-            environ={
-                "REQUEST_METHOD": "POST",
-                "CONTENT_TYPE": content_type,
-                "CONTENT_LENGTH": str(content_length),
-            },
-        )
+        title = fields["title"].value if "title" in fields else "Lecture"
+        lang = fields["lang"].value if "lang" in fields else "auto"
+        model = fields["model"].value if "model" in fields else "large-v3-turbo"
 
-        title = fs.getvalue("title", "Lecture")
-        lang = fs.getvalue("lang", "auto")
-        model = fs.getvalue("model", "large-v3-turbo")
-
-        audio_item = fs["audio"] if "audio" in fs else None
-        if audio_item is None or getattr(audio_item, "file", None) is None:
+        audio_item = fields.get("audio")
+        if audio_item is None:
             self._send_json(400, {"error": "missing audio field"})
             return
 
-        audio_bytes = audio_item.file.read()
+        audio_bytes = audio_item.raw
         if len(audio_bytes) < MIN_BYTES:
             self._send_json(400, {"error": "audio blob too small — recording may be empty"})
             return
@@ -313,6 +454,61 @@ class TabTranscribeHandler(BaseHTTPRequestHandler):
             (session_id, session_dir, audio_path, title, model, lang)
         )
         self._send_json(200, {"session_id": session_id})
+
+    def _handle_pending(self):
+        self._send_json(200, {"pending": list_pending(OUT_BASE)})
+
+    def _handle_upload_transcript(self):
+        """Store an already-downloaded transcript (.txt) for later notes.
+
+        Accepts either a file field ``transcript`` or a plain ``text`` field,
+        plus an optional ``title``. Nothing is transcribed here — the file is
+        parked with status "pending" for the separate note-generation step.
+        """
+        fields, err = self._read_multipart(MAX_TRANSCRIPT_BYTES)
+        if err is not None:
+            code = err[0]
+            msg = "transcript " + err[1] if code == 413 else err[1]
+            self._send_json(code, {"error": msg})
+            return
+
+        title = (fields["title"].value if "title" in fields else "").strip()
+        source_filename = None
+        text = None
+
+        # Prefer an uploaded file; fall back to a pasted "text" field.
+        transcript_item = fields.get("transcript")
+        if transcript_item is not None and transcript_item.filename is not None:
+            source_filename = transcript_item.filename
+            text = transcript_item.value
+        elif "text" in fields:
+            text = fields["text"].value
+
+        if text is None:
+            self._send_json(400, {"error": "provide a 'transcript' file or a 'text' field"})
+            return
+
+        text = text.strip()
+        if len(text.encode("utf-8")) < MIN_TRANSCRIPT_BYTES:
+            self._send_json(400, {"error": "transcript is empty or too short"})
+            return
+
+        # Default the title from the source filename when none was given.
+        if not title:
+            if source_filename:
+                title = pathlib.Path(source_filename).stem
+            else:
+                title = "Transcript"
+
+        session_dir = write_transcript_session(
+            title, text, OUT_BASE, source_filename=source_filename
+        )
+        self._send_json(200, {
+            "folder": str(session_dir),
+            "title": title,
+            "chars": len(text),
+            "status": "pending",
+        })
 
 
 # --------------------------------------------------------------------------- #
