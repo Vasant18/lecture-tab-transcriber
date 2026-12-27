@@ -42,7 +42,7 @@ BIND = "127.0.0.1"
 
 TRANSCRIBE_SH = os.environ.get(
     "TRANSCRIBE_SH",
-    "~/lecture-transcriber/bin/transcribe.sh",
+    str(HERE.parent / "lecture-transcriber" / "bin" / "transcribe.sh"),
 )
 
 OUT_BASE = pathlib.Path(

@@ -6,7 +6,7 @@ cd "$(dirname "$0")"
 
 PORT="${PORT:-7070}"
 URL="http://127.0.0.1:${PORT}"
-TRANSCRIBE_SH="${TRANSCRIBE_SH:-~/lecture-transcriber/bin/transcribe.sh}"
+TRANSCRIBE_SH="${TRANSCRIBE_SH:-$(cd .. && pwd)/lecture-transcriber/bin/transcribe.sh}"
 
 if [ ! -x "$TRANSCRIBE_SH" ]; then
   echo "ERROR: transcribe.sh not found or not executable at:"
